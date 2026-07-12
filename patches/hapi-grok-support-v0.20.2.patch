@@ -1,0 +1,1420 @@
+diff --git a/bun.lock b/bun.lock
+index 8400dfe..7a40e43 100644
+--- a/bun.lock
++++ b/bun.lock
+@@ -1074,6 +1074,8 @@
+ 
+     "@twsxtd/hapi-linux-x64": ["@twsxtd/hapi-linux-x64@0.20.2", "", { "os": "linux", "cpu": "x64", "bin": { "hapi": "bin/hapi" } }, "sha512-AWFK3ERb6oY0tOzGaNrKEOqSFWBb/HjJ90Q8TOOLZIlckSVFSa5l5ortDOpiTlLf5fTIgfx3hRlR56eOrVfP4Q=="],
+ 
++    "@twsxtd/hapi-win32-x64": ["@twsxtd/hapi-win32-x64@0.20.2", "", { "os": "win32", "cpu": "x64", "bin": { "hapi": "bin/hapi.exe" } }, "sha512-o4O/q+vvVrOt4kLy2uBcR/ubQChQeDvq1TtybGkyPq9u1Y4LZkBbM36++TBzAXXaCNn86hQDOUjZs9seXoi18A=="],
++
+     "@types/aria-query": ["@types/aria-query@5.0.4", "", {}, "sha512-rfT93uj5s0PRL7EzccGMs3brplhcrghnDoV26NqKhCAS1hVo+WdNsPvE/yb6ilfr5hi2MEk6d5EWJTKdxg8jVw=="],
+ 
+     "@types/babel__core": ["@types/babel__core@7.20.5", "", { "dependencies": { "@babel/parser": "^7.20.7", "@babel/types": "^7.20.7", "@types/babel__generator": "*", "@types/babel__template": "*", "@types/babel__traverse": "*" } }, "sha512-qoQprZvz5wQFJwMDqeseRXWv3rqMvhgpbXFfVyWhbx9X47POIA6i/+dXefEmZKoAgOaTdaIgNSMqMIU61yRyzA=="],
+diff --git a/cli/src/commands/claude.ts b/cli/src/commands/claude.ts
+index 6b72a51..03f1417 100644
+--- a/cli/src/commands/claude.ts
++++ b/cli/src/commands/claude.ts
+@@ -90,6 +90,7 @@ ${chalk.bold('Usage:')}
+   hapi cursor            Start Cursor Agent mode
+   hapi gemini            Start Gemini ACP mode
+   hapi opencode          Start OpenCode ACP mode
++  hapi grok              Start Grok Build mode
+   hapi resume [id]       Resume an existing HAPI session locally
+   hapi mcp               Start MCP stdio bridge
+   hapi connect           (not available in direct-connect mode)
+diff --git a/cli/src/commands/grok.ts b/cli/src/commands/grok.ts
+new file mode 100644
+index 0000000..e9b47a8
+--- /dev/null
++++ b/cli/src/commands/grok.ts
+@@ -0,0 +1,82 @@
++import chalk from 'chalk'
++import { authAndSetupMachineIfNeeded } from '@/ui/auth'
++import { initializeToken } from '@/ui/tokenInit'
++import { maybeAutoStartServer } from '@/utils/autoStartServer'
++import type { CommandDefinition } from './types'
++import { GROK_PERMISSION_MODES } from '@hapi/protocol/modes'
++import type { GrokPermissionMode } from '@hapi/protocol/types'
++
++export const grokCommand: CommandDefinition = {
++    name: 'grok',
++    requiresRuntimeAssets: true,
++    run: async ({ commandArgs }) => {
++        try {
++            const options: {
++                startedBy?: 'runner' | 'terminal'
++                startingMode?: 'local' | 'remote'
++                permissionMode?: GrokPermissionMode
++                model?: string
++                resumeSessionId?: string
++                grokArgs?: string[]
++            } = {}
++            const unknownArgs: string[] = []
++            let hasExplicitPermissionMode = false
++
++            for (let i = 0; i < commandArgs.length; i++) {
++                const arg = commandArgs[i]
++                if (arg === '--started-by') {
++                    options.startedBy = commandArgs[++i] as 'runner' | 'terminal'
++                } else if (arg === '--hapi-starting-mode') {
++                    const value = commandArgs[++i]
++                    if (value === 'local' || value === 'remote') {
++                        options.startingMode = value
++                    } else {
++                        throw new Error('Invalid --hapi-starting-mode (expected local or remote)')
++                    }
++                } else if (arg === '--permission-mode') {
++                    const mode = commandArgs[++i]
++                    if (!mode || !(GROK_PERMISSION_MODES as readonly string[]).includes(mode)) {
++                        throw new Error(`Invalid --permission-mode value: ${mode ?? '(missing)'}`)
++                    }
++                    options.permissionMode = mode as GrokPermissionMode
++                    hasExplicitPermissionMode = true
++                } else if ((arg === '--yolo' || arg === '--always-approve') && !hasExplicitPermissionMode) {
++                    options.permissionMode = 'yolo'
++                } else if (arg === '--resume' || arg === '-r') {
++                    const sessionId = commandArgs[i + 1]
++                    if (sessionId && !sessionId.startsWith('-')) {
++                        options.resumeSessionId = sessionId
++                        i += 1
++                    } else {
++                        unknownArgs.push(arg)
++                    }
++                } else if (arg === '--model' || arg === '-m') {
++                    const model = commandArgs[++i]
++                    if (!model) {
++                        throw new Error('Missing --model value')
++                    }
++                    options.model = model
++                } else {
++                    unknownArgs.push(arg)
++                }
++            }
++
++            if (unknownArgs.length > 0) {
++                options.grokArgs = unknownArgs
++            }
++
++            await initializeToken()
++            await maybeAutoStartServer()
++            await authAndSetupMachineIfNeeded()
++
++            const { runGrok } = await import('@/grok/runGrok')
++            await runGrok(options)
++        } catch (error) {
++            console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
++            if (process.env.DEBUG) {
++                console.error(error)
++            }
++            process.exit(1)
++        }
++    }
++}
+diff --git a/cli/src/commands/registry.ts b/cli/src/commands/registry.ts
+index 6ff3691..ac9a431 100644
+--- a/cli/src/commands/registry.ts
++++ b/cli/src/commands/registry.ts
+@@ -7,6 +7,7 @@ import { runnerCommand } from './runner'
+ import { resumeCommand } from './resume'
+ import { doctorCommand } from './doctor'
+ import { geminiCommand } from './gemini'
++import { grokCommand } from './grok'
+ import { kimiCommand } from './kimi'
+ import { opencodeCommand } from './opencode'
+ import { hookForwarderCommand } from './hookForwarder'
+@@ -23,6 +24,7 @@ const COMMANDS: CommandDefinition[] = [
+     geminiCommand,
+     kimiCommand,
+     opencodeCommand,
++    grokCommand,
+     mcpCommand,
+     hubCommand,
+     { ...hubCommand, name: 'server' },
+diff --git a/cli/src/grok/grokLocal.ts b/cli/src/grok/grokLocal.ts
+new file mode 100644
+index 0000000..6343474
+--- /dev/null
++++ b/cli/src/grok/grokLocal.ts
+@@ -0,0 +1,58 @@
++import { logger } from '@/ui/logger';
++import { spawnWithTerminalGuard } from '@/utils/spawnWithTerminalGuard';
++
++export function filterResumeArgs(args: string[]): string[] {
++    const result: string[] = [];
++    for (let i = 0; i < args.length; i++) {
++        const arg = args[i];
++        if (arg === '--resume' || arg === '-r') {
++            if (args[i + 1] && !args[i + 1].startsWith('-')) {
++                i += 1;
++            }
++            logger.debug('[GrokLocal] Filtered resume flag - session managed by hapi');
++            continue;
++        }
++        result.push(arg);
++    }
++    return result;
++}
++
++export async function grokLocal(opts: {
++    path: string;
++    sessionId: string | null;
++    abort: AbortSignal;
++    model?: string | null;
++    yolo?: boolean;
++    grokArgs?: string[];
++}): Promise<void> {
++    const args: string[] = [];
++
++    if (opts.yolo) {
++        args.push('--yolo', '--always-approve');
++    }
++    if (opts.sessionId) {
++        args.push('--resume', opts.sessionId);
++    }
++    if (opts.model) {
++        args.push('--model', opts.model);
++    }
++    if (opts.grokArgs) {
++        args.push(...filterResumeArgs(opts.grokArgs));
++    }
++
++    logger.debug(`[GrokLocal] Spawning grok with args: ${JSON.stringify(args)}`);
++
++    await spawnWithTerminalGuard({
++        command: 'grok',
++        args,
++        cwd: opts.path,
++        env: process.env,
++        signal: opts.abort,
++        shell: process.platform === 'win32',
++        logLabel: 'GrokLocal',
++        spawnName: 'grok',
++        installHint: 'Grok Build CLI (curl -fsSL https://x.ai/cli/install.sh | bash)',
++        includeCause: true,
++        logExit: true
++    });
++}
+diff --git a/cli/src/grok/grokLocalLauncher.ts b/cli/src/grok/grokLocalLauncher.ts
+new file mode 100644
+index 0000000..8774805
+--- /dev/null
++++ b/cli/src/grok/grokLocalLauncher.ts
+@@ -0,0 +1,42 @@
++import { grokLocal } from './grokLocal';
++import { GrokSession } from './session';
++import type { PermissionMode } from './types';
++import { BaseLocalLauncher } from '@/modules/common/launcher/BaseLocalLauncher';
++
++function isYolo(mode: PermissionMode | undefined): boolean {
++    return mode === 'yolo';
++}
++
++export async function grokLocalLauncher(session: GrokSession): Promise<'switch' | 'exit'> {
++    if (session.sessionId) {
++        session.onSessionFound(session.sessionId);
++    }
++
++    const launcher = new BaseLocalLauncher({
++        label: 'grok-local',
++        failureLabel: 'Local Grok process failed',
++        queue: session.queue,
++        rpcHandlerManager: session.client.rpcHandlerManager,
++        startedBy: session.startedBy,
++        startingMode: session.startingMode,
++        launch: async (abortSignal) => {
++            await grokLocal({
++                path: session.path,
++                sessionId: session.sessionId,
++                abort: abortSignal,
++                model: session.getModel(),
++                yolo: isYolo(session.getPermissionMode() as PermissionMode | undefined),
++                grokArgs: session.grokArgs
++            });
++        },
++        sendFailureMessage: (message) => {
++            session.sendSessionEvent({ type: 'message', message });
++        },
++        recordLocalLaunchFailure: (message, exitReason) => {
++            session.recordLocalLaunchFailure(message, exitReason);
++        }
++    });
++
++    const result = await launcher.run();
++    return result === 'exit' ? 'exit' : 'switch';
++}
+diff --git a/cli/src/grok/grokRemoteLauncher.ts b/cli/src/grok/grokRemoteLauncher.ts
+new file mode 100644
+index 0000000..d37dc59
+--- /dev/null
++++ b/cli/src/grok/grokRemoteLauncher.ts
+@@ -0,0 +1,250 @@
++import React from 'react';
++import { logger } from '@/ui/logger';
++import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
++import { convertAgentMessage } from '@/agent/messageConverter';
++import type { AgentMessage, McpServerStdio, PromptContent } from '@/agent/types';
++import { RemoteLauncherBase, type RemoteLauncherDisplayContext, type RemoteLauncherExitReason } from '@/modules/common/remote/RemoteLauncherBase';
++import { GeminiDisplay } from '@/ui/ink/GeminiDisplay';
++import type { GrokSession } from './session';
++import type { PermissionMode } from './types';
++import { createGrokBackend } from './utils/grokBackend';
++import { GrokPermissionHandler } from './utils/permissionHandler';
++
++class GrokRemoteLauncher extends RemoteLauncherBase {
++    private readonly session: GrokSession;
++    private backend: ReturnType<typeof createGrokBackend> | null = null;
++    private permissionHandler: GrokPermissionHandler | null = null;
++    private happyServer: { stop: () => void } | null = null;
++    private abortController = new AbortController();
++    private displayPermissionMode: PermissionMode | null = null;
++    private displayModel: string | null = null;
++
++    constructor(session: GrokSession) {
++        super(process.env.DEBUG ? session.logPath : undefined);
++        this.session = session;
++    }
++
++    public async launch(): Promise<RemoteLauncherExitReason> {
++        return this.start({
++            onExit: () => this.handleExitFromUi(),
++            onSwitchToLocal: () => this.handleSwitchFromUi()
++        });
++    }
++
++    protected createDisplay(context: RemoteLauncherDisplayContext): React.ReactElement {
++        return React.createElement(GeminiDisplay, context);
++    }
++
++    protected async runMainLoop(): Promise<void> {
++        const session = this.session;
++        const messageBuffer = this.messageBuffer;
++
++        const { server: happyServer, mcpServers } = await buildHapiMcpBridge(session.client);
++        this.happyServer = happyServer;
++
++        const backend = createGrokBackend({
++            model: session.getModel() ?? undefined,
++            permissionMode: session.getPermissionMode() as string | undefined
++        });
++        this.backend = backend;
++
++        backend.onStderrError((error) => {
++            logger.debug('[grok-remote] stderr error', error);
++            session.sendSessionEvent({ type: 'message', message: error.message });
++            messageBuffer.addMessage(error.message, 'status');
++        });
++
++        await backend.initialize();
++
++        const acpMcpServers = toAcpMcpServers(mcpServers);
++        const resumeSessionId = session.sessionId;
++        let acpSessionId: string;
++        if (resumeSessionId) {
++            try {
++                acpSessionId = await backend.loadSession({
++                    sessionId: resumeSessionId,
++                    cwd: session.path,
++                    mcpServers: acpMcpServers
++                });
++            } catch (error) {
++                logger.warn('[grok-remote] resume failed, starting new session', error);
++                session.sendSessionEvent({
++                    type: 'message',
++                    message: 'Grok resume failed; starting a new session.'
++                });
++                acpSessionId = await backend.newSession({
++                    cwd: session.path,
++                    mcpServers: acpMcpServers
++                });
++            }
++        } else {
++            acpSessionId = await backend.newSession({
++                cwd: session.path,
++                mcpServers: acpMcpServers
++            });
++        }
++        session.onSessionFound(acpSessionId);
++
++        this.permissionHandler = new GrokPermissionHandler(
++            session.client,
++            backend,
++            () => session.getPermissionMode() as PermissionMode | undefined
++        );
++
++        this.applyDisplayMode(session.getPermissionMode() as PermissionMode | undefined, session.getModel() ?? undefined);
++
++        this.setupAbortHandlers(session.client.rpcHandlerManager, {
++            onAbort: () => this.handleAbort(),
++            onSwitch: () => this.handleSwitchRequest()
++        });
++
++        const sendReady = () => {
++            session.sendSessionEvent({ type: 'ready' });
++        };
++
++        while (!this.shouldExit) {
++            const batch = await session.queue.waitForMessagesAndGetAsString(this.abortController.signal);
++            if (!batch) {
++                if (this.abortController.signal.aborted && !this.shouldExit) {
++                    continue;
++                }
++                break;
++            }
++
++            this.applyDisplayMode(batch.mode.permissionMode, batch.mode.model);
++            messageBuffer.addMessage(batch.message, 'user');
++
++            const promptContent: PromptContent[] = [{
++                type: 'text',
++                text: batch.message
++            }];
++
++            session.onThinkingChange(true);
++
++            try {
++                await backend.prompt(acpSessionId, promptContent, (message: AgentMessage) => {
++                    this.handleAgentMessage(message);
++                });
++            } catch (error) {
++                const errorMessage = error instanceof Error ? error.message : String(error);
++                logger.warn('[grok-remote] prompt failed', { message: errorMessage });
++                session.sendSessionEvent({
++                    type: 'message',
++                    message: `Grok prompt failed: ${errorMessage}`
++                });
++                messageBuffer.addMessage(`Grok prompt failed: ${errorMessage}`, 'status');
++            } finally {
++                session.onThinkingChange(false);
++                await this.permissionHandler?.cancelAll('Prompt finished');
++                if (session.queue.size() === 0 && !this.shouldExit) {
++                    sendReady();
++                }
++            }
++        }
++    }
++
++    protected async cleanup(): Promise<void> {
++        this.clearAbortHandlers(this.session.client.rpcHandlerManager);
++
++        if (this.permissionHandler) {
++            await this.permissionHandler.cancelAll('Session ended');
++            this.permissionHandler = null;
++        }
++
++        if (this.backend) {
++            await this.backend.disconnect();
++            this.backend = null;
++        }
++
++        if (this.happyServer) {
++            this.happyServer.stop();
++            this.happyServer = null;
++        }
++    }
++
++    private handleAgentMessage(message: AgentMessage): void {
++        const converted = convertAgentMessage(message);
++        if (converted) {
++            this.session.sendAgentMessage(converted);
++        }
++
++        switch (message.type) {
++            case 'text':
++                this.messageBuffer.addMessage(message.text, 'assistant');
++                break;
++            case 'reasoning':
++                this.messageBuffer.addMessage(`[Thinking] ${message.text.substring(0, 100)}...`, 'system');
++                break;
++            case 'tool_call':
++                this.messageBuffer.addMessage(`Tool call: ${message.name}`, 'tool');
++                break;
++            case 'tool_result':
++                this.messageBuffer.addMessage('Tool result received', 'result');
++                break;
++            case 'plan':
++                this.messageBuffer.addMessage('Plan updated', 'status');
++                break;
++            case 'error':
++                this.messageBuffer.addMessage(message.message, 'status');
++                break;
++            case 'turn_complete':
++                this.messageBuffer.addMessage('Turn complete', 'status');
++                break;
++            default: {
++                const _exhaustive: never = message;
++                return _exhaustive;
++            }
++        }
++    }
++
++    private applyDisplayMode(permissionMode: PermissionMode | undefined, model?: string): void {
++        if (permissionMode && permissionMode !== this.displayPermissionMode) {
++            this.displayPermissionMode = permissionMode;
++            this.messageBuffer.addMessage(`[MODE:${permissionMode}]`, 'system');
++        }
++        if (model && model !== this.displayModel) {
++            this.displayModel = model;
++            this.messageBuffer.addMessage(`[MODEL:${model}]`, 'system');
++        }
++    }
++
++    private async handleAbort(): Promise<void> {
++        const backend = this.backend;
++        if (backend && this.session.sessionId) {
++            await backend.cancelPrompt(this.session.sessionId);
++        }
++        await this.permissionHandler?.cancelAll('User aborted');
++        this.session.sendSessionEvent({ type: 'message', message: 'Session aborted' });
++        this.session.queue.reset();
++        this.session.onThinkingChange(false);
++        this.abortController.abort();
++        this.abortController = new AbortController();
++        this.messageBuffer.addMessage('Turn aborted', 'status');
++    }
++
++    private async handleExitFromUi(): Promise<void> {
++        await this.requestExit('exit', () => this.handleAbort());
++    }
++
++    private async handleSwitchFromUi(): Promise<void> {
++        await this.requestExit('switch', () => this.handleAbort());
++    }
++
++    private async handleSwitchRequest(): Promise<void> {
++        await this.requestExit('switch', () => this.handleAbort());
++    }
++}
++
++function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
++    return Object.entries(config).map(([name, entry]) => ({
++        name,
++        command: entry.command,
++        args: entry.args,
++        env: []
++    }));
++}
++
++export async function grokRemoteLauncher(session: GrokSession): Promise<'switch' | 'exit'> {
++    const launcher = new GrokRemoteLauncher(session);
++    return launcher.launch();
++}
+diff --git a/cli/src/grok/loop.ts b/cli/src/grok/loop.ts
+new file mode 100644
+index 0000000..6234c04
+--- /dev/null
++++ b/cli/src/grok/loop.ts
+@@ -0,0 +1,58 @@
++import { MessageQueue2 } from '@/utils/MessageQueue2';
++import { logger } from '@/ui/logger';
++import { runLocalRemoteSession } from '@/agent/loopBase';
++import { GrokSession } from './session';
++import { grokLocalLauncher } from './grokLocalLauncher';
++import { grokRemoteLauncher } from './grokRemoteLauncher';
++import { ApiClient, ApiSessionClient } from '@/lib';
++import type { GrokMode, PermissionMode } from './types';
++
++interface GrokLoopOptions {
++    path: string;
++    startingMode?: 'local' | 'remote';
++    startedBy?: 'runner' | 'terminal';
++    onModeChange: (mode: 'local' | 'remote') => void;
++    messageQueue: MessageQueue2<GrokMode>;
++    session: ApiSessionClient;
++    api: ApiClient;
++    permissionMode?: PermissionMode;
++    model?: string;
++    resumeSessionId?: string;
++    grokArgs?: string[];
++    onSessionReady?: (session: GrokSession) => void;
++}
++
++export async function grokLoop(opts: GrokLoopOptions): Promise<void> {
++    const logPath = logger.getLogPath();
++    const startedBy = opts.startedBy ?? 'terminal';
++    const startingMode = opts.startingMode ?? 'local';
++
++    const session = new GrokSession({
++        api: opts.api,
++        client: opts.session,
++        path: opts.path,
++        sessionId: opts.resumeSessionId ?? null,
++        logPath,
++        messageQueue: opts.messageQueue,
++        onModeChange: opts.onModeChange,
++        mode: startingMode,
++        startedBy,
++        startingMode,
++        permissionMode: opts.permissionMode ?? 'default',
++        model: opts.model ?? null,
++        grokArgs: opts.grokArgs
++    });
++
++    if (opts.resumeSessionId) {
++        session.onSessionFound(opts.resumeSessionId);
++    }
++
++    await runLocalRemoteSession({
++        session,
++        startingMode: opts.startingMode,
++        logTag: 'grok-loop',
++        runLocal: grokLocalLauncher,
++        runRemote: grokRemoteLauncher,
++        onSessionReady: opts.onSessionReady
++    });
++}
+diff --git a/cli/src/grok/runGrok.ts b/cli/src/grok/runGrok.ts
+new file mode 100644
+index 0000000..b6c1b9c
+--- /dev/null
++++ b/cli/src/grok/runGrok.ts
+@@ -0,0 +1,169 @@
++import { logger } from '@/ui/logger';
++import { grokLoop } from './loop';
++import { MessageQueue2 } from '@/utils/MessageQueue2';
++import { hashObject } from '@/utils/deterministicJson';
++import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
++import type { AgentState } from '@/api/types';
++import type { GrokSession } from './session';
++import type { GrokMode, PermissionMode } from './types';
++import { bootstrapSession } from '@/agent/sessionFactory';
++import { createModeChangeHandler, createRunnerLifecycle, setControlledByUser } from '@/agent/runnerLifecycle';
++import { isPermissionModeAllowedForFlavor } from '@hapi/protocol';
++import { PermissionModeSchema } from '@hapi/protocol/schemas';
++import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
++import { getInvokedCwd } from '@/utils/invokedCwd';
++
++export async function runGrok(opts: {
++    startedBy?: 'runner' | 'terminal';
++    startingMode?: 'local' | 'remote';
++    permissionMode?: PermissionMode;
++    model?: string;
++    resumeSessionId?: string;
++    grokArgs?: string[];
++} = {}): Promise<void> {
++    const workingDirectory = getInvokedCwd();
++    const startedBy = opts.startedBy ?? 'terminal';
++
++    logger.debug(`[grok] Starting with options: startedBy=${startedBy}, startingMode=${opts.startingMode}`);
++
++    if (startedBy === 'runner' && opts.startingMode === 'local') {
++        logger.debug('[grok] Runner spawn requested with local mode; forcing remote mode');
++        opts.startingMode = 'remote';
++    }
++
++    const initialState: AgentState = {
++        controlledByUser: false
++    };
++
++    const { api, session } = await bootstrapSession({
++        flavor: 'grok',
++        startedBy,
++        workingDirectory,
++        agentState: initialState,
++        model: opts.model
++    });
++
++    const startingMode: 'local' | 'remote' = opts.startingMode
++        ?? (startedBy === 'runner' ? 'remote' : 'local');
++
++    setControlledByUser(session, startingMode);
++
++    const messageQueue = new MessageQueue2<GrokMode>((mode) => hashObject({
++        permissionMode: mode.permissionMode,
++        model: mode.model ?? null
++    }));
++
++    const sessionWrapperRef: { current: GrokSession | null } = { current: null };
++    let currentPermissionMode: PermissionMode = opts.permissionMode ?? 'default';
++    let sessionModel: string | null = opts.model ?? null;
++
++    const lifecycle = createRunnerLifecycle({
++        session,
++        logTag: 'grok',
++        stopKeepAlive: () => sessionWrapperRef.current?.stopKeepAlive()
++    });
++
++    lifecycle.registerProcessHandlers();
++    registerKillSessionHandler(session.rpcHandlerManager, lifecycle.cleanupAndExit);
++
++    const syncSessionMode = () => {
++        const sessionInstance = sessionWrapperRef.current;
++        if (!sessionInstance) {
++            return;
++        }
++        sessionInstance.setPermissionMode(currentPermissionMode);
++        sessionInstance.setModel(sessionModel);
++        sessionInstance.pushKeepAlive();
++        logger.debug(`[grok] Synced session config for keepalive: permissionMode=${currentPermissionMode}, model=${sessionModel ?? '(default)'}`);
++    };
++
++    session.onUserMessage((message, localId) => {
++        const formattedText = formatMessageWithAttachments(message.content.text, message.content.attachments);
++        const mode: GrokMode = {
++            permissionMode: currentPermissionMode,
++            model: sessionModel ?? undefined
++        };
++        messageQueue.push(formattedText, mode, localId);
++    });
++
++    session.onCancelQueuedMessage((localId) => {
++        const removed = messageQueue.cancelByLocalId(localId);
++        logger.debug(`[grok] cancelByLocalId(${localId}): ${removed ? 'removed' : 'not found (best-effort)'}`);
++        return removed;
++    });
++
++    const resolvePermissionMode = (value: unknown): PermissionMode => {
++        const parsed = PermissionModeSchema.safeParse(value);
++        if (!parsed.success || !isPermissionModeAllowedForFlavor(parsed.data, 'grok')) {
++            throw new Error('Invalid permission mode');
++        }
++        return parsed.data as PermissionMode;
++    };
++
++    const resolveModel = (value: unknown): string | null => {
++        if (value === null) {
++            return null;
++        }
++        if (typeof value !== 'string' || value.trim().length === 0) {
++            throw new Error('Invalid model');
++        }
++        return value.trim();
++    };
++
++    session.rpcHandlerManager.registerHandler('set-session-config', async (payload: unknown) => {
++        if (!payload || typeof payload !== 'object') {
++            throw new Error('Invalid session config payload');
++        }
++        const config = payload as { permissionMode?: unknown; model?: unknown };
++        const applied: Record<string, unknown> = {};
++
++        if (config.permissionMode !== undefined) {
++            currentPermissionMode = resolvePermissionMode(config.permissionMode);
++            applied.permissionMode = currentPermissionMode;
++        }
++
++        if (config.model !== undefined) {
++            sessionModel = resolveModel(config.model);
++            applied.model = sessionModel;
++        }
++
++        syncSessionMode();
++        return { applied };
++    });
++
++    let crashed = false;
++
++    try {
++        await grokLoop({
++            path: workingDirectory,
++            startingMode,
++            startedBy,
++            messageQueue,
++            session,
++            api,
++            permissionMode: currentPermissionMode,
++            model: sessionModel ?? undefined,
++            resumeSessionId: opts.resumeSessionId,
++            grokArgs: opts.grokArgs,
++            onModeChange: createModeChangeHandler(session),
++            onSessionReady: (instance) => {
++                sessionWrapperRef.current = instance;
++                syncSessionMode();
++            }
++        });
++    } catch (error) {
++        crashed = true;
++        lifecycle.markCrash(error);
++        logger.debug('[grok] Loop error:', error);
++    } finally {
++        const localFailure = sessionWrapperRef.current?.localLaunchFailure;
++        if (localFailure?.exitReason === 'exit') {
++            lifecycle.setExitCode(1);
++            lifecycle.setArchiveReason(`Local launch failed: ${localFailure.message.slice(0, 200)}`);
++            lifecycle.setSessionEndReason('error');
++        } else if (!crashed) {
++            lifecycle.setSessionEndReason('completed');
++        }
++        await lifecycle.cleanupAndExit();
++    }
++}
+diff --git a/cli/src/grok/session.ts b/cli/src/grok/session.ts
+new file mode 100644
+index 0000000..37fb13d
+--- /dev/null
++++ b/cli/src/grok/session.ts
+@@ -0,0 +1,78 @@
++import { ApiClient, ApiSessionClient } from '@/lib';
++import { MessageQueue2 } from '@/utils/MessageQueue2';
++import { AgentSessionBase } from '@/agent/sessionBase';
++import type { GrokMode, PermissionMode } from './types';
++import type { LocalLaunchExitReason } from '@/agent/localLaunchPolicy';
++
++type LocalLaunchFailure = {
++    message: string;
++    exitReason: LocalLaunchExitReason;
++};
++
++export class GrokSession extends AgentSessionBase<GrokMode> {
++    readonly startedBy: 'runner' | 'terminal';
++    readonly startingMode: 'local' | 'remote';
++    readonly grokArgs?: string[];
++    localLaunchFailure: LocalLaunchFailure | null = null;
++
++    constructor(opts: {
++        api: ApiClient;
++        client: ApiSessionClient;
++        path: string;
++        logPath: string;
++        sessionId: string | null;
++        messageQueue: MessageQueue2<GrokMode>;
++        onModeChange: (mode: 'local' | 'remote') => void;
++        mode?: 'local' | 'remote';
++        startedBy: 'runner' | 'terminal';
++        startingMode: 'local' | 'remote';
++        permissionMode?: PermissionMode;
++        model?: string | null;
++        grokArgs?: string[];
++    }) {
++        super({
++            api: opts.api,
++            client: opts.client,
++            path: opts.path,
++            logPath: opts.logPath,
++            sessionId: opts.sessionId,
++            messageQueue: opts.messageQueue,
++            onModeChange: opts.onModeChange,
++            mode: opts.mode,
++            sessionLabel: 'GrokSession',
++            sessionIdLabel: 'Grok',
++            applySessionIdToMetadata: (metadata, sessionId) => ({
++                ...metadata,
++                grokSessionId: sessionId
++            }),
++            permissionMode: opts.permissionMode,
++            model: opts.model
++        });
++
++        this.startedBy = opts.startedBy;
++        this.startingMode = opts.startingMode;
++        this.permissionMode = opts.permissionMode;
++        this.model = opts.model;
++        this.grokArgs = opts.grokArgs;
++    }
++
++    setPermissionMode = (mode: PermissionMode): void => {
++        this.permissionMode = mode;
++    };
++
++    setModel = (model: string | null): void => {
++        this.model = model;
++    };
++
++    recordLocalLaunchFailure = (message: string, exitReason: LocalLaunchExitReason): void => {
++        this.localLaunchFailure = { message, exitReason };
++    };
++
++    sendAgentMessage = (message: unknown): void => {
++        this.client.sendAgentMessage(message);
++    };
++
++    sendSessionEvent = (event: Parameters<ApiSessionClient['sendSessionEvent']>[0]): void => {
++        this.client.sendSessionEvent(event);
++    };
++}
+diff --git a/cli/src/grok/types.ts b/cli/src/grok/types.ts
+new file mode 100644
+index 0000000..a16442d
+--- /dev/null
++++ b/cli/src/grok/types.ts
+@@ -0,0 +1,8 @@
++import type { GrokPermissionMode } from '@hapi/protocol/types';
++
++export type PermissionMode = GrokPermissionMode;
++
++export interface GrokMode {
++    permissionMode: PermissionMode;
++    model?: string;
++}
+diff --git a/cli/src/grok/utils/grokBackend.ts b/cli/src/grok/utils/grokBackend.ts
+new file mode 100644
+index 0000000..237dd8f
+--- /dev/null
++++ b/cli/src/grok/utils/grokBackend.ts
+@@ -0,0 +1,46 @@
++import { AcpSdkBackend } from '@/agent/backends/acp';
++
++function filterEnv(env: NodeJS.ProcessEnv): Record<string, string> {
++    const result: Record<string, string> = {};
++    for (const [key, value] of Object.entries(env)) {
++        if (value !== undefined) {
++            result[key] = value;
++        }
++    }
++    return result;
++}
++
++export function createGrokBackend(opts: {
++    model?: string;
++    permissionMode?: string;
++}): AcpSdkBackend {
++    const yolo = opts.permissionMode === 'yolo';
++    const args: string[] = [];
++
++    // Grok Build CLI accepts --yolo as a top-level shorthand. Keep it before
++    // the `agent` subcommand so HAPI's yolo switch opens the same Grok mode.
++    if (yolo) {
++        args.push('--yolo');
++    }
++
++    args.push('agent');
++
++    if (opts.model) {
++        args.push('--model', opts.model);
++    }
++
++    // The ACP agent help documents --always-approve for automatic tool approval.
++    // Passing both --yolo and --always-approve is accepted by Grok 0.2.x and
++    // makes the intent explicit for agent stdio sessions.
++    if (yolo) {
++        args.push('--always-approve');
++    }
++
++    args.push('stdio');
++
++    return new AcpSdkBackend({
++        command: 'grok',
++        args,
++        env: filterEnv(process.env)
++    });
++}
+diff --git a/cli/src/grok/utils/permissionHandler.ts b/cli/src/grok/utils/permissionHandler.ts
+new file mode 100644
+index 0000000..1bf5f6b
+--- /dev/null
++++ b/cli/src/grok/utils/permissionHandler.ts
+@@ -0,0 +1,170 @@
++import type { ApiSessionClient } from '@/api/apiSession';
++import type { AgentBackend, PermissionRequest, PermissionResponse } from '@/agent/types';
++import type { GrokPermissionMode } from '@hapi/protocol/types';
++import { deriveToolName } from '@/agent/utils';
++import { logger } from '@/ui/logger';
++import {
++    BasePermissionHandler,
++    type AutoApprovalDecision,
++    type PendingPermissionRequest,
++    type PermissionCompletion
++} from '@/modules/common/permission/BasePermissionHandler';
++
++interface PermissionResponseMessage {
++    id: string;
++    approved: boolean;
++    decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort';
++    reason?: string;
++}
++
++function deriveToolInput(request: PermissionRequest): unknown {
++    if (request.rawInput !== undefined) {
++        return request.rawInput;
++    }
++    return request.rawOutput;
++}
++
++function pickOptionId(request: PermissionRequest, preferredKinds: string[]): string | null {
++    for (const kind of preferredKinds) {
++        const match = request.options.find((option) => option.kind === kind);
++        if (match) {
++            return match.optionId;
++        }
++    }
++    return request.options.length > 0 ? request.options[0].optionId : null;
++}
++
++function mapDecisionToOutcome(request: PermissionRequest, decision: PermissionResponseMessage['decision']): PermissionResponse {
++    if (decision === 'abort') {
++        return { outcome: 'cancelled' };
++    }
++
++    if (decision === 'approved_for_session') {
++        const optionId = pickOptionId(request, ['allow_always', 'allow_once']);
++        return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
++    }
++
++    if (decision === 'approved') {
++        const optionId = pickOptionId(request, ['allow_once', 'allow_always']);
++        return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
++    }
++
++    const optionId = pickOptionId(request, ['reject_once', 'reject_always']);
++    return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
++}
++
++export class GrokPermissionHandler extends BasePermissionHandler<PermissionResponseMessage, void> {
++    private readonly pendingBackendRequests = new Map<string, PermissionRequest>();
++
++    constructor(
++        session: ApiSessionClient,
++        private readonly backend: AgentBackend,
++        private readonly getPermissionMode: () => GrokPermissionMode | undefined
++    ) {
++        super(session);
++        this.backend.onPermissionRequest((request) => this.handlePermissionRequest(request));
++    }
++
++    private handlePermissionRequest(request: PermissionRequest): void {
++        const toolName = deriveToolName({
++            title: request.title,
++            kind: request.kind,
++            rawInput: request.rawInput
++        });
++        const toolInput = deriveToolInput(request);
++        const mode = this.getPermissionMode() ?? 'default';
++
++        const autoDecision = this.resolveAutoApprovalDecision(mode, toolName, request.toolCallId);
++        if (autoDecision) {
++            void this.autoApprove(request, toolName, toolInput, autoDecision);
++            return;
++        }
++
++        this.pendingBackendRequests.set(request.id, request);
++        this.addPendingRequest(request.id, toolName, toolInput, {
++            resolve: () => {},
++            reject: () => {}
++        });
++
++        logger.debug(`[Grok] Permission request queued for ${toolName} (${request.id})`);
++    }
++
++    private async autoApprove(
++        request: PermissionRequest,
++        toolName: string,
++        toolInput: unknown,
++        decision: AutoApprovalDecision
++    ): Promise<void> {
++        const outcome = mapDecisionToOutcome(request, decision);
++        await this.backend.respondToPermission(request.sessionId, request, outcome);
++
++        this.client.updateAgentState((currentState) => ({
++            ...currentState,
++            completedRequests: {
++                ...currentState.completedRequests,
++                [request.id]: {
++                    tool: toolName,
++                    arguments: toolInput,
++                    createdAt: Date.now(),
++                    completedAt: Date.now(),
++                    status: 'approved',
++                    decision
++                }
++            }
++        }));
++
++        logger.debug(`[Grok] Auto-approved ${toolName} (${request.id}) mode=${decision}`);
++    }
++
++    protected async handlePermissionResponse(
++        response: PermissionResponseMessage,
++        pending: PendingPermissionRequest<void>
++    ): Promise<PermissionCompletion> {
++        const pendingRequest = this.pendingBackendRequests.get(response.id);
++        if (pendingRequest) {
++            this.pendingBackendRequests.delete(response.id);
++        } else {
++            logger.debug('[Grok] Permission response missing backend request', response.id);
++        }
++
++        const decision = response.decision ?? (response.approved ? 'approved' : 'denied');
++
++        if (decision === 'abort' && pendingRequest) {
++            await this.backend.cancelPrompt(pendingRequest.sessionId);
++        }
++
++        if (pendingRequest) {
++            const outcome = mapDecisionToOutcome(pendingRequest, decision);
++            await this.backend.respondToPermission(pendingRequest.sessionId, pendingRequest, outcome);
++        }
++
++        pending.resolve();
++
++        logger.debug(`[Grok] Permission ${response.approved ? 'approved' : 'denied'} for ${pending.toolName}`);
++
++        return {
++            status: response.approved ? 'approved' : 'denied',
++            decision,
++            reason: response.reason
++        };
++    }
++
++    protected handleMissingPendingResponse(response: PermissionResponseMessage): void {
++        logger.debug('[Grok] Permission response received for unknown request', response.id);
++    }
++
++    async cancelAll(reason: string): Promise<void> {
++        const pending = Array.from(this.pendingBackendRequests.values());
++        this.pendingBackendRequests.clear();
++
++        for (const request of pending) {
++            await this.backend.respondToPermission(request.sessionId, request, { outcome: 'cancelled' });
++        }
++
++        this.cancelPendingRequests({
++            completedReason: reason,
++            rejectMessage: reason,
++            decision: 'abort'
++        });
++    }
++}
+diff --git a/cli/src/runner/buildCliArgs.test.ts b/cli/src/runner/buildCliArgs.test.ts
+index 46fe662..d4715ec 100644
+--- a/cli/src/runner/buildCliArgs.test.ts
++++ b/cli/src/runner/buildCliArgs.test.ts
+@@ -2,6 +2,13 @@ import { describe, it, expect } from 'vitest'
+ import { buildCliArgs } from './run'
+ 
+ describe('buildCliArgs', () => {
++    it('uses the grok command for grok agent', () => {
++        const args = buildCliArgs('grok', {
++            directory: '/tmp',
++        })
++        expect(args[0]).toBe('grok')
++    })
++
+     it('adds --permission-mode for valid permission mode', () => {
+         const args = buildCliArgs('claude', {
+             directory: '/tmp',
+diff --git a/cli/src/runner/run.ts b/cli/src/runner/run.ts
+index f49d3b1..7948144 100644
+--- a/cli/src/runner/run.ts
++++ b/cli/src/runner/run.ts
+@@ -1097,11 +1097,13 @@ export function buildCliArgs(
+       ? 'cursor'
+       : agent === 'gemini'
+         ? 'gemini'
+-        : agent === 'kimi'
+-          ? 'kimi'
+-          : agent === 'opencode'
+-            ? 'opencode'
+-            : 'claude';
++        : agent === 'grok'
++          ? 'grok'
++          : agent === 'kimi'
++            ? 'kimi'
++            : agent === 'opencode'
++              ? 'opencode'
++              : 'claude';
+   const args = [agentCommand];
+   if (options.resumeSessionId) {
+     if (agent === 'codex') {
+diff --git a/hub/src/sync/sessionCache.ts b/hub/src/sync/sessionCache.ts
+index ecfabd7..66d838a 100644
+--- a/hub/src/sync/sessionCache.ts
++++ b/hub/src/sync/sessionCache.ts
+@@ -913,10 +913,11 @@ export class SessionCache {
+ 
+     private extractAgentSessionId(
+         metadata: NonNullable<Session['metadata']>
+-    ): { field: 'codexSessionId' | 'claudeSessionId' | 'geminiSessionId' | 'opencodeSessionId' | 'cursorSessionId'; value: string } | null {
++    ): { field: 'codexSessionId' | 'claudeSessionId' | 'geminiSessionId' | 'grokSessionId' | 'opencodeSessionId' | 'cursorSessionId'; value: string } | null {
+         if (metadata.codexSessionId) return { field: 'codexSessionId', value: metadata.codexSessionId }
+         if (metadata.claudeSessionId) return { field: 'claudeSessionId', value: metadata.claudeSessionId }
+         if (metadata.geminiSessionId) return { field: 'geminiSessionId', value: metadata.geminiSessionId }
++        if (metadata.grokSessionId) return { field: 'grokSessionId', value: metadata.grokSessionId }
+         if (metadata.opencodeSessionId) return { field: 'opencodeSessionId', value: metadata.opencodeSessionId }
+         if (metadata.cursorSessionId) return { field: 'cursorSessionId', value: metadata.cursorSessionId }
+         return null
+diff --git a/hub/src/sync/sessionModel.test.ts b/hub/src/sync/sessionModel.test.ts
+index 4ec57f5..9d2477d 100644
+--- a/hub/src/sync/sessionModel.test.ts
++++ b/hub/src/sync/sessionModel.test.ts
+@@ -747,6 +747,63 @@ describe('session model', () => {
+         }
+     })
+ 
++    it('passes resume session ID to rpc gateway when resuming grok session', async () => {
++        const store = new Store(':memory:')
++        const engine = new SyncEngine(
++            store,
++            {} as never,
++            new RpcRegistry(),
++            { broadcast() {} } as never
++        )
++
++        try {
++            const session = engine.getOrCreateSession(
++                'session-grok-resume',
++                {
++                    path: '/tmp/project',
++                    host: 'localhost',
++                    machineId: 'machine-1',
++                    flavor: 'grok',
++                    grokSessionId: 'grok-session-1'
++                },
++                null,
++                'default',
++                'sonnet'
++            )
++            engine.getOrCreateMachine(
++                'machine-1',
++                { host: 'localhost', platform: 'linux', happyCliVersion: '0.1.0' },
++                null,
++                'default'
++            )
++            engine.handleMachineAlive({ machineId: 'machine-1', time: Date.now() })
++
++            let capturedResumeSessionId: string | undefined
++            ;(engine as any).rpcGateway.spawnSession = async (
++                _machineId: string,
++                _directory: string,
++                _agent: string,
++                _model?: string,
++                _modelReasoningEffort?: string,
++                _yolo?: boolean,
++                _sessionType?: 'simple' | 'worktree',
++                _worktreeName?: string,
++                resumeSessionId?: string
++            ) => {
++                capturedResumeSessionId = resumeSessionId
++                return { type: 'success', sessionId: session.id }
++            }
++            ;(engine as any).waitForSessionActive = async () => true
++
++            const result = await engine.resumeSession(session.id, 'default')
++
++            expect(result).toEqual({ type: 'success', sessionId: session.id })
++            expect(capturedResumeSessionId).toBe('grok-session-1')
++        } finally {
++            engine.stop()
++        }
++    })
++
+     it('recovers claude resume session ID from stored messages when metadata is missing it', async () => {
+         const store = new Store(':memory:')
+         const engine = new SyncEngine(
+@@ -1508,20 +1565,51 @@ describe('session model', () => {
+             expect(messages.length).toBeGreaterThanOrEqual(1)
+         })
+ 
+-        it('preserves sessions with different agent session IDs', async () => {
++        it('deduplicates sessions with the same grok session ID', async () => {
+             const store = new Store(':memory:')
+             const events: SyncEvent[] = []
+             const cache = new SessionCache(store, createPublisher(events))
+ 
+             const s1 = cache.getOrCreateSession(
+                 'tag-1',
+-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
++                { path: '/tmp/project', host: 'localhost', flavor: 'grok', grokSessionId: 'thread-X' },
+                 null,
+                 'default'
+             )
++            store.messages.addMessage(s1.id, { type: 'text', text: 'hello from s1' }, 'local-1')
++
+             const s2 = cache.getOrCreateSession(
+                 'tag-2',
+-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-Y' },
++                { path: '/tmp/project', host: 'localhost', flavor: 'grok', grokSessionId: 'thread-X' },
++                null,
++                'default'
++            )
++
++            expect(s1.id).not.toBe(s2.id)
++
++            await cache.deduplicateByAgentSessionId(s2.id)
++
++            expect(cache.getSession(s1.id)).toBeUndefined()
++            expect(cache.getSession(s2.id)).toBeDefined()
++
++            const messages = store.messages.getMessages(s2.id, 100)
++            expect(messages.length).toBeGreaterThanOrEqual(1)
++        })
++
++        it('preserves sessions with different grok session IDs', async () => {
++            const store = new Store(':memory:')
++            const events: SyncEvent[] = []
++            const cache = new SessionCache(store, createPublisher(events))
++
++            const s1 = cache.getOrCreateSession(
++                'tag-1',
++                { path: '/tmp/project', host: 'localhost', flavor: 'grok', grokSessionId: 'thread-X' },
++                null,
++                'default'
++            )
++            const s2 = cache.getOrCreateSession(
++                'tag-2',
++                { path: '/tmp/project', host: 'localhost', flavor: 'grok', grokSessionId: 'thread-Y' },
+                 null,
+                 'default'
+             )
+@@ -1532,6 +1620,7 @@ describe('session model', () => {
+             expect(cache.getSession(s2.id)).toBeDefined()
+         })
+ 
++
+         it('does not merge across namespaces', async () => {
+             const store = new Store(':memory:')
+             const events: SyncEvent[] = []
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index a7f88c0..b30df7b 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -706,6 +706,7 @@ export class SyncEngine {
+         const flavor = this.resolveFlavor(session)
+         if (flavor === 'codex') return metadata.codexSessionId ?? null
+         if (flavor === 'gemini') return metadata.geminiSessionId ?? null
++        if (flavor === 'grok') return metadata.grokSessionId ?? null
+         if (flavor === 'opencode') return metadata.opencodeSessionId ?? null
+         if (flavor === 'cursor') return metadata.cursorSessionId ?? null
+         if (flavor === 'kimi') return metadata.kimiSessionId ?? null
+diff --git a/shared/src/flavors.ts b/shared/src/flavors.ts
+index a4832e9..0cbdf5a 100644
+--- a/shared/src/flavors.ts
++++ b/shared/src/flavors.ts
+@@ -16,6 +16,7 @@ const FLAVOR_CAPS: Record<AgentFlavor, ReadonlySet<Capability>> = {
+     codex: new Set([Capabilities.ModelChange]),
+     cursor: new Set([Capabilities.ModelChange]),
+     opencode: new Set([Capabilities.ModelChange]),
++    grok: new Set([]),
+ }
+ 
+ // --- Flavor display names ---
+@@ -26,6 +27,7 @@ const FLAVOR_LABELS: Record<AgentFlavor, string> = {
+     codex: 'Codex',
+     cursor: 'Cursor',
+     opencode: 'OpenCode',
++    grok: 'Grok',
+ }
+ 
+ // --- Query functions ---
+diff --git a/shared/src/modes.ts b/shared/src/modes.ts
+index c8eb738..3f36054 100644
+--- a/shared/src/modes.ts
++++ b/shared/src/modes.ts
+@@ -7,7 +7,7 @@ import { z } from 'zod'
+  */
+ export const AGENT_MESSAGE_PAYLOAD_TYPE = 'codex' as const
+ 
+-export const AGENT_FLAVORS = ['claude', 'codex', 'cursor', 'gemini', 'kimi', 'opencode'] as const
++export const AGENT_FLAVORS = ['claude', 'codex', 'cursor', 'gemini', 'kimi', 'opencode', 'grok'] as const
+ export type AgentFlavor = typeof AGENT_FLAVORS[number]
+ export const AgentFlavorSchema = z.enum(AGENT_FLAVORS)
+ 
+@@ -26,6 +26,9 @@ export type GeminiPermissionMode = typeof GEMINI_PERMISSION_MODES[number]
+ export const KIMI_PERMISSION_MODES = ['default', 'read-only', 'safe-yolo', 'yolo'] as const
+ export type KimiPermissionMode = typeof KIMI_PERMISSION_MODES[number]
+ 
++export const GROK_PERMISSION_MODES = ['default', 'yolo'] as const
++export type GrokPermissionMode = typeof GROK_PERMISSION_MODES[number]
++
+ export const OPENCODE_PERMISSION_MODES = ['default', 'plan', 'yolo'] as const
+ export type OpencodePermissionMode = typeof OPENCODE_PERMISSION_MODES[number]
+ 
+@@ -113,6 +116,9 @@ export function getPermissionModesForFlavor(flavor?: string | null): readonly Pe
+     if (flavor === 'opencode') {
+         return OPENCODE_PERMISSION_MODES
+     }
++    if (flavor === 'grok') {
++        return GROK_PERMISSION_MODES
++    }
+     if (flavor === 'cursor') {
+         return CURSOR_PERMISSION_MODES
+     }
+diff --git a/shared/src/schemas.ts b/shared/src/schemas.ts
+index 22a6fd5..e6b2286 100644
+--- a/shared/src/schemas.ts
++++ b/shared/src/schemas.ts
+@@ -38,6 +38,7 @@ export const MetadataSchema = z.object({
+     geminiSessionId: z.string().optional(),
+     opencodeSessionId: z.string().optional(),
+     cursorSessionId: z.string().optional(),
++    grokSessionId: z.string().optional(),
+     cursorSessionProtocol: z.enum(['acp', 'stream-json']).optional(),
+     // Drives the web `CursorMigrationBanner`:
+     //   'in_progress' = legacy-to-ACP transplant currently running; banner shows spinner + "Upgrading..."
+diff --git a/shared/src/sessionSummary.ts b/shared/src/sessionSummary.ts
+index 16421c4..98ebe1d 100644
+--- a/shared/src/sessionSummary.ts
++++ b/shared/src/sessionSummary.ts
+@@ -69,6 +69,7 @@ export function toSessionSummary(session: Session): SessionSummary {
+             ?? session.metadata.opencodeSessionId
+             ?? session.metadata.cursorSessionId
+             ?? session.metadata.kimiSessionId
++            ?? session.metadata.grokSessionId
+             ?? undefined,
+         lifecycleState: session.metadata.lifecycleState
+     } : null
+diff --git a/web/src/components/NewSession/types.ts b/web/src/components/NewSession/types.ts
+index eaa3c82..47c030d 100644
+--- a/web/src/components/NewSession/types.ts
++++ b/web/src/components/NewSession/types.ts
+@@ -37,6 +37,9 @@ export const MODEL_OPTIONS: Record<AgentType, { value: string; label: string }[]
+         ...modelPresetOptions(GEMINI_MODEL_PRESETS, GEMINI_MODEL_LABELS),
+     ],
+     opencode: [],
++    grok: [
++        { value: 'auto', label: 'Default' },
++    ],
+ }
+ 
+ export const CODEX_REASONING_EFFORT_OPTIONS: { value: CodexReasoningEffort; label: string }[] = [
+diff --git a/web/src/main.tsx b/web/src/main.tsx
+index 569e77e..b9c96f0 100644
+--- a/web/src/main.tsx
++++ b/web/src/main.tsx
+@@ -4,7 +4,6 @@ import { QueryClientProvider } from '@tanstack/react-query'
+ import { ReactQueryDevtools } from '@tanstack/react-query-devtools'
+ import { RouterProvider, createMemoryHistory } from '@tanstack/react-router'
+ import './index.css'
+-import { registerSW } from 'virtual:pwa-register'
+ import { initializeFontScale } from '@/hooks/useFontScale'
+ import { getTelegramWebApp, isTelegramEnvironment, loadTelegramSdk } from './hooks/useTelegram'
+ import { queryClient } from './lib/query-client'
+@@ -34,6 +33,21 @@ function getInitialPath(): string {
+     return sessionId ? `/sessions/${sessionId}` : '/sessions'
+ }
+ 
++async function cleanupLegacyServiceWorker() {
++    try {
++        if ('serviceWorker' in navigator) {
++            const registrations = await navigator.serviceWorker.getRegistrations()
++            await Promise.all(registrations.map((registration) => registration.unregister()))
++        }
++        if ('caches' in window) {
++            const cacheNames = await caches.keys()
++            await Promise.all(cacheNames.map((cacheName) => caches.delete(cacheName)))
++        }
++    } catch (error) {
++        console.warn('Legacy service worker cleanup failed:', error)
++    }
++}
++
+ async function bootstrap() {
+     installScrollRestorationGuard()
+     initializeFontScale()
+@@ -52,26 +66,7 @@ async function bootstrap() {
+         restoreSpaRedirect()
+     }
+ 
+-    const updateSW = registerSW({
+-        onNeedRefresh() {
+-            if (confirm('New version available! Reload to update?')) {
+-                updateSW(true)
+-            }
+-        },
+-        onOfflineReady() {
+-            console.log('App ready for offline use')
+-        },
+-        onRegistered(registration) {
+-            if (registration) {
+-                setInterval(() => {
+-                    registration.update()
+-                }, 60 * 60 * 1000)
+-            }
+-        },
+-        onRegisterError(error) {
+-            console.error('SW registration error:', error)
+-        }
+-    })
++    void cleanupLegacyServiceWorker()
+ 
+     const history = isTelegram
+         ? createMemoryHistory({ initialEntries: [getInitialPath()] })
