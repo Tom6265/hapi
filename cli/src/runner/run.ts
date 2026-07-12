@@ -1097,11 +1097,13 @@ export function buildCliArgs(
       ? 'cursor'
       : agent === 'gemini'
         ? 'gemini'
-        : agent === 'kimi'
-          ? 'kimi'
-          : agent === 'opencode'
-            ? 'opencode'
-            : 'claude';
+        : agent === 'grok'
+          ? 'grok'
+          : agent === 'kimi'
+            ? 'kimi'
+            : agent === 'opencode'
+              ? 'opencode'
+              : 'claude';
   const args = [agentCommand];
   if (options.resumeSessionId) {
     if (agent === 'codex') {

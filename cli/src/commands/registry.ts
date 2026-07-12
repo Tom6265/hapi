@@ -7,6 +7,7 @@ import { runnerCommand } from './runner'
 import { resumeCommand } from './resume'
 import { doctorCommand } from './doctor'
 import { geminiCommand } from './gemini'
+import { grokCommand } from './grok'
 import { kimiCommand } from './kimi'
 import { opencodeCommand } from './opencode'
 import { hookForwarderCommand } from './hookForwarder'
@@ -23,6 +24,7 @@ const COMMANDS: CommandDefinition[] = [
     geminiCommand,
     kimiCommand,
     opencodeCommand,
+    grokCommand,
     mcpCommand,
     hubCommand,
     { ...hubCommand, name: 'server' },

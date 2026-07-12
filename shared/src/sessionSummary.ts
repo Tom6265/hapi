@@ -69,6 +69,7 @@ export function toSessionSummary(session: Session): SessionSummary {
             ?? session.metadata.opencodeSessionId
             ?? session.metadata.cursorSessionId
             ?? session.metadata.kimiSessionId
+            ?? session.metadata.grokSessionId
             ?? undefined,
         lifecycleState: session.metadata.lifecycleState
     } : null

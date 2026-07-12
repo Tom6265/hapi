@@ -2,6 +2,13 @@ import { describe, it, expect } from 'vitest'
 import { buildCliArgs } from './run'
 
 describe('buildCliArgs', () => {
+    it('uses the grok command for grok agent', () => {
+        const args = buildCliArgs('grok', {
+            directory: '/tmp',
+        })
+        expect(args[0]).toBe('grok')
+    })
+
     it('adds --permission-mode for valid permission mode', () => {
         const args = buildCliArgs('claude', {
             directory: '/tmp',
